@@ -275,7 +275,7 @@ function syncLine(){return syncInfo||(D.lastSync?'Ultimo aggiornamento: '+fdate(
 function collView(){
   return `<div class="hd"><h1>Collezione</h1><button class="icon-btn" data-a="newrec" aria-label="Aggiungi disco a mano"><svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button></div>
   <div class="card">${D.set.user
-    ?`<div class="hd"><span><b>Discogs</b> · ${esc(D.set.user)}</span><button class="btn" data-a="sync" ${syncing?'disabled':''}>${syncing?'Aggiorno…':'Aggiorna'}</button></div><p class="hint sync">${esc(syncLine())}</p>`
+    ?`<div class="hd"><span><b>Discogs</b> · ${esc(D.set.user)}</span><button class="btn" data-a="sync" ${syncing?'disabled':''}>${syncing?'Aggiorno…':'Aggiorna'}</button></div><p class="hint sync">${esc(syncLine())}</p><p class="hint dsync">${esc(durInfo)}</p>`
     :`<p class="hint" style="margin-top:0">Per importare i tuoi dischi inserisci il nome utente Discogs nelle Impostazioni.</p><button class="btn" data-a="tab" data-v="settings">Vai alle Impostazioni</button>`}</div>
   ${seg('cf',[['all','Tutti'],['never','Mai ascoltati'],['played','Ascoltati']],cf)}
   <input type="search" id="q" placeholder="Cerca titolo o artista" value="${esc(q)}" autocomplete="off">
@@ -560,6 +560,7 @@ async function syncDiscogs(){
     syncInfo=nf0.format(seen.size)+' dischi su Discogs'+(added?', '+nf0.format(added)+' nuovi':'')+' · '+fdate(D.lastSync);
   }catch(e){syncInfo=e.message||'Importazione non riuscita.';toast(syncInfo)}
   syncing=false;save();
+  if(D.records.some(r=>r.did&&!r.dur))fillDurations();
 }
 
 async function exportData(){
@@ -623,10 +624,38 @@ document.addEventListener('change',e=>{
   else if(t.id==='dtok'){D.set.token=t.value.trim();store()}
   else if(t.id==='imp'&&t.files&&t.files[0]){importData(t.files[0]);t.value=''}
 });
-function autoSync(){if(D.set.user&&!syncing&&Date.now()-(D.lastSync||0)>864e5)syncDiscogs()}
+function autoSync(){if(D.set.user&&!syncing&&Date.now()-(D.lastSync||0)>864e5)syncDiscogs();else if(D.records.some(r=>r.did&&!r.dur))fillDurations()}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let durRun=false,durInfo='';
+async function fillDurations(){
+  if(durRun||syncing)return;durRun=true;
+  const todo=()=>D.records.filter(r=>r.did&&!r.dur);
+  const setD=t=>{durInfo=t;for(const e of document.querySelectorAll('.dsync'))e.textContent=t};
+  const list=todo(),n=list.length,gap=D.set.token?1100:2600;let done=0,errs=0;
+  for(const r of list){
+    if(errs>=3)break;
+    if(r.dur){done++;continue}
+    setD('Scarico le durate da Discogs: '+done+' di '+n+'…');
+    for(let tries=0;tries<4;tries++){
+      const u=new URL('https://api.discogs.com/releases/'+encodeURIComponent(r.did));if(D.set.token)u.searchParams.set('token',D.set.token.trim());
+      let res;try{res=await fetch(u)}catch(e){errs++;break}
+      if(res.status===429){setD('Discogs chiede una pausa, riprendo tra poco…');await sleep(20000);continue}
+      if(res.status===404){r.dur=parseTracks([]);errs=0;break}
+      if(!res.ok){errs++;break}
+      try{r.dur=parseTracks((await res.json()).tracklist);errs=0}catch(e){errs++}
+      break;
+    }
+    done++;if(done%10===0)store();
+    await sleep(gap);
+  }
+  store();durRun=false;
+  const left=todo().length;
+  setD(!n?'':left?'Durate pronte per '+(n-left)+' dischi su '+n+': le altre al prossimo aggiornamento.':'Durate di tutti i dischi pronte.');
+}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!$('.ov'))render()});
 
 render();
+if(D.records.some(r=>r.did&&!r.dur))setTimeout(fillDurations,4000);
 {const r=recMap.get(D.now.rid);if(r&&r.did&&!r.dur)loadDur(r).then(()=>{if(tab==='home'&&!$('.ov'))render()})}
 if('serviceWorker' in navigator&&location.protocol==='https:'&&!location.hostname.endsWith('claude.ai')){
   try{navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
