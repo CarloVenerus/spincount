@@ -32,6 +32,7 @@ h1{font:400 34px/1 var(--fh);text-transform:uppercase;letter-spacing:-.01em;marg
 .logo b{font-weight:400;color:var(--pink);text-shadow:3px 3px 0 var(--ink)}
 h2{font:400 19px/1.1 var(--fh);text-transform:uppercase;margin:30px 0 8px;padding-bottom:6px;border-bottom:3px solid var(--ink)}
 .hd h2{flex:1}
+h3.letter{font:400 18px var(--fh);color:var(--ink);margin:20px 0 2px;border-bottom:2px solid var(--ink);padding-bottom:2px}
 h3{font:700 13px var(--ft);text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:18px 0 4px}
 a{color:var(--redt)}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -80,7 +81,8 @@ input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(-
 .tt small{color:var(--mut);font-size:13px}
 .cover{display:block;width:50px;height:50px;flex:none;overflow:hidden;border:2px solid var(--ink);background:radial-gradient(circle,var(--yel) 0 20%,#111 21% 100%)}
 .cover img{width:100%;height:100%;object-fit:cover;display:block}
-.cover.big{width:min(240px,64vw);height:min(240px,64vw);margin:6px auto 0;border-width:3px;box-shadow:6px 6px 0 var(--pink)}
+.sheet .stats b{font-size:18px}
+.cover.big{width:min(200px,54vw);height:min(200px,54vw);margin:6px auto 0;border-width:3px;box-shadow:6px 6px 0 var(--pink)}
 .now input{margin-top:12px}
 .play{width:100%;min-height:60px;font-size:20px;margin-top:6px}
 .quick{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
@@ -180,7 +182,9 @@ function save(){store();render()}
 let tab='home',q='',cf='all',period='all',sortBy='plays',syncing=false,syncInfo='',recMap=new Map(),tick=null;
 const st=()=>D.styli.find(s=>s.id===D.active)||D.styli[0];
 const used=p=>(p.offset||0)+D.sessions.reduce((a,s)=>s.sid===p.id?a+s.min:a,0);
-const sortedRecords=()=>[...D.records].sort((a,b)=>(a.artist||'').localeCompare(b.artist||'','it')||(a.title||'').localeCompare(b.title||'','it'));
+const CMP=new Intl.Collator('it',{sensitivity:'base',numeric:true});
+const sortedRecords=()=>[...D.records].sort((a,b)=>(!a.artist-!b.artist)||CMP.compare(a.artist||'',b.artist||'')||CMP.compare(a.title||'',b.title||''));
+const initial=r=>{const c=(r.artist||'').trim().charAt(0).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');return /[A-Z]/.test(c)?c:(c?'#':'?')};
 function playsMap(from){const m=new Map();for(const s of D.sessions){if(!s.rid||(from&&s.ts<from))continue;const r=m.get(s.rid)||{rid:s.rid,plays:0,min:0,last:0};r.plays+=pv(s.kind);r.min+=s.min;r.last=Math.max(r.last,s.ts);m.set(s.rid,r)}return m}
 function recentRecords(n){const out=[],seen=new Set();for(const s of [...D.sessions].sort((a,b)=>b.ts-a.ts)){if(!s.rid||seen.has(s.rid))continue;seen.add(s.rid);const r=recMap.get(s.rid);if(r)out.push(r);if(out.length>=n)break}return out}
 
@@ -263,7 +267,8 @@ function collList(){
   const pm=playsMap(),s=q.trim().toLowerCase();
   const list=sortedRecords().filter(r=>{const p=pm.has(r.id);if(cf==='never'&&p)return false;if(cf==='played'&&!p)return false;return !s||(r.title||'').toLowerCase().includes(s)||(r.artist||'').toLowerCase().includes(s)});
   if(!D.records.length)return '<p class="hint">Nessun disco ancora. Importali da Discogs o aggiungili a mano con il +.</p>';
-  return `<p class="count">${list.length===1?'1 disco':nf0.format(list.length)+' dischi'}</p><div class="list">${list.map(r=>recRow(r,(pm.get(r.id)||{}).plays)).join('')}</div>`;
+  let last='',h='';for(const r of list){const L=initial(r);if(L!==last){if(last)h+='</div>';h+=`<h3 class="letter">${esc(L)}</h3><div class="list">`;last=L}h+=recRow(r,(pm.get(r.id)||{}).plays)}if(last)h+='</div>';
+  return `<p class="count">${list.length===1?'1 disco':nf0.format(list.length)+' dischi'}</p>${h}`;
 }
 function settingsView(){
   const styli=[...D.styli].sort((a,b)=>(b.created||0)-(a.created||0));
@@ -361,12 +366,16 @@ function recDetail(id){
     const p=ses.reduce((a,s)=>a+pv(s.kind),0),m=ses.reduce((a,s)=>a+s.min,0);
     $('.sheet-bd',ov).innerHTML=`<div class="det">${cover(r,true)}<h2>${esc(r.title)}</h2><p class="sub">${esc([r.artist,r.year||'',r.format].filter(Boolean).join(' · '))}</p>${r.did&&!r.inColl?'<p class="hint warn">Non è più nella tua collezione Discogs</p>':''}</div>
     <div class="stats"><div><b>${plays(p)}</b><span>ascolti</span></div><div><b>${esc(dur(m))}</b><span>di ascolto</span></div><div><b>${ses.length?esc(new Date(ses[0].ts).toLocaleDateString('it-IT',{day:'numeric',month:'short'})):'—'}</b><span>ultimo</span></div></div>
+    <div class="quick"><button class="btn" data-s="qside"><span>+ Un lato</span><small>${D.set.side} min</small></button><button class="btn" data-s="qalbum"><span>+ Disco intero</span><small>${D.set.album} min</small></button><button class="btn" data-s="qman"><span>+ A mano</span><small>ore e minuti</small></button></div>
+    <p class="hint center">Si aggiunge alla puntina «${esc(st().name)}»</p>
     <h3>Ascolti</h3>${ses.length?'<div class="list">'+ses.map(s=>sesRow(s,false,true)).join('')+'</div>':'<p class="hint">Mai ascoltato da quando usi l\'app.</p>'}
     ${r.did?`<div class="row2"><a class="btn" href="https://www.discogs.com/release/${encodeURIComponent(r.did)}" target="_blank" rel="noopener">Apri su Discogs</a></div>`:'<div class="row2"><button class="btn" data-s="edit">Modifica disco</button><button class="btn danger" data-s="del">Elimina disco</button></div>'}`;
   };
   draw();
   ov.addEventListener('click',e=>{
     const d=e.target.closest('[data-a="delses"]');if(d)return delSession(d.dataset.id,draw);
+    const q=e.target.closest('[data-s="qside"],[data-s="qalbum"],[data-s="qman"]');
+    if(q){const r=recMap.get(id);if(!r)return;if(q.dataset.s==='qman')return manualSheet(r,draw);const side=q.dataset.s==='qside';log(side?D.set.side:D.set.album,side?'side':'album',Date.now(),st(),r,'',false);return draw()}
     const b=e.target.closest('[data-s="edit"],[data-s="del"]');if(!b)return;
     if(b.dataset.s==='edit')return recEdit(recMap.get(id),draw);
     if(!b.dataset.sure){b.dataset.sure=1;b.textContent='Tocca di nuovo per eliminare';return}
@@ -386,16 +395,17 @@ function delSession(id,after){
   const [s]=D.sessions.splice(i,1);save();after&&after();
   toast('Ascolto eliminato','Annulla',()=>{D.sessions.push(s);save();after&&after()});
 }
-function manualSheet(){
-  let rec=recMap.get(D.now.rid)||null;
+function manualSheet(preset,done){
+  const fromNow=!preset;
+  let rec=preset||recMap.get(D.now.rid)||null;
   const ov=sheet('Aggiungi ascolto',`<div class="form"><div class="two"><label>Ore<input type="number" name="h" min="0" max="12" inputmode="numeric" value="0"></label><label>Minuti<input type="number" name="m" min="0" max="59" inputmode="numeric" value="45"></label></div>
     <label>Quando<input type="datetime-local" name="d" value="${nowLocal()}" max="${nowLocal()}"></label>
     <div class="lblock">Disco</div><div class="mrec"></div>
-    <label>Nota<input type="text" name="n" maxlength="80" value="${esc(D.now.note)}"></label></div>`,{ok:ov=>{
+    <label>Nota<input type="text" name="n" maxlength="80" value="${fromNow?esc(D.now.note):''}"></label></div>`,{ok:ov=>{
       const min=Math.round((+$('[name=h]',ov).value||0)*60+(+$('[name=m]',ov).value||0));
       if(min<1){toast('Inserisci una durata');return false}
       const dv=$('[name=d]',ov).value,ts=dv?new Date(dv).getTime():Date.now();
-      log(min,'manual',Math.min(ts,Date.now()),st(),rec,$('[name=n]',ov).value);
+      log(min,'manual',Math.min(ts,Date.now()),st(),rec,$('[name=n]',ov).value,fromNow);done&&done();
     }});
   const drawRec=()=>{$('.mrec',ov).innerHTML=`<div class="nowrow"><button class="pick" data-s="pick">${cover(rec)}<span class="tt"><b>${esc(rec?rec.title:'Nessun disco')}</b><small>${esc(rec?rec.artist:'Tocca per sceglierlo')}</small></span></button>${rec?'<button class="icon-btn sm" data-s="clr" aria-label="Togli disco">×</button>':''}</div>`};
   drawRec();
@@ -455,10 +465,10 @@ function stylusEdit(p){
 }
 
 /* ---------- Azioni ---------- */
-function log(min,kind,ts,p,rec,note){
+function log(min,kind,ts,p,rec,note,fromNow=true){
   D.sessions.push({id:uid(),sid:p.id,rid:rec?rec.id:'',min,ts,kind,note:(note||'').trim()});
   // Dopo un lato il disco resta selezionato, così puoi segnare anche l'altro lato.
-  if(kind!=='side')D.now={rid:'',note:''};
+  if(fromNow&&kind!=='side')D.now={rid:'',note:''};
   save();toast('Aggiunti '+dur(min)+(rec?' · '+rec.title:''));
 }
 function startRun(){D.run={sid:st().id,ts:Date.now()};save()}
