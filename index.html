@@ -170,10 +170,10 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const needDur=r=>!!r&&(!r.dur||(!r.dur.total&&r.dur.v!==2))&&(!!r.did||!!(r.title&&r.artist));
 const dgGap=()=>D.set.token?1100:2600;
 async function getJ(url,host){
-  for(let i=0;i<4;i++){
+  for(let i=0;i<5;i++){
     let res;try{res=await fetch(url)}catch(e){throw new Error('net')}
     if(res.status===404)return null;
-    if(res.status===429||res.status===503){await sleep(host==='mb'?3000:20000);continue}
+    if(res.status===429||res.status===503){await sleep(host==='mb'?4000*(i+1):20000);continue}
     if(!res.ok)throw new Error('http');
     return await res.json();
   }
