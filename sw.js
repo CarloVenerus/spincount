@@ -1,5 +1,5 @@
 // Tiene l'app disponibile anche offline. Per pubblicare una nuova versione cambia il numero qui sotto.
-const CACHE = 'spincount-v3';
+const CACHE = 'spincount-v4';
 const FONTS = 'spincount-fonts';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
@@ -15,8 +15,6 @@ self.addEventListener('activate', e => {
   );
 });
 
-// File dell'app: risponde subito dalla copia salvata e intanto scarica l'eventuale versione nuova.
-// Discogs e copertine passano sempre dalla rete.
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
@@ -32,13 +30,25 @@ self.addEventListener('fetch', e => {
     return;
   }
   if (url.origin !== location.origin) return;
-  e.respondWith(
-    caches.open(CACHE).then(async cache => {
-      const hit = await cache.match(e.request, { ignoreSearch: true });
-      const net = fetch(e.request)
-        .then(res => { if (res.ok) cache.put(e.request, res.clone()); return res; })
-        .catch(() => hit);
-      return hit || net;
-    })
-  );
+  const page = e.request.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('index.html');
+  if (page) {
+    // La pagina: prima la versione online (così gli aggiornamenti arrivano subito), la copia salvata se sei offline.
+    e.respondWith(caches.open(CACHE).then(async cache => {
+      try {
+        const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 4000);
+        const res = await fetch(e.request, { cache: 'no-store', signal: ctl.signal }); clearTimeout(t);
+        if (res.ok) { cache.put('./index.html', res.clone()); return res; }
+        throw 0;
+      } catch (err) {
+        return (await cache.match('./index.html')) || (await cache.match(e.request, { ignoreSearch: true })) || Response.error();
+      }
+    }));
+    return;
+  }
+  // Icone e manifest: copia salvata subito, aggiornata in sottofondo.
+  e.respondWith(caches.open(CACHE).then(async cache => {
+    const hit = await cache.match(e.request, { ignoreSearch: true });
+    const net = fetch(e.request).then(res => { if (res.ok) cache.put(e.request, res.clone()); return res; }).catch(() => hit);
+    return hit || net;
+  }));
 });
