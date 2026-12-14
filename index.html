@@ -165,14 +165,82 @@ function parseTracks(tl){const sides={};let total=0,missing=0,count=0;
     const pos=String(t.position||'').replace(/^\d+[-.]/,'').trim().toUpperCase(),m=pos.match(/^([A-Z])(?=\d|\.|$)/);if(m)sides[m[1]]=(sides[m[1]]||0)+sec}
   return{sides,total,missing,count,at:Date.now()}}
 const durLoading=new Map(),durFail=new Set();
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// Serve cercare la durata se manca, o se una ricerca vecchia (solo Discogs) non l'aveva trovata.
+const needDur=r=>!!r&&(!r.dur||(!r.dur.total&&r.dur.v!==2))&&(!!r.did||!!(r.title&&r.artist));
+const dgGap=()=>D.set.token?1100:2600;
+async function getJ(url,host){
+  for(let i=0;i<4;i++){
+    let res;try{res=await fetch(url)}catch(e){throw new Error('net')}
+    if(res.status===404)return null;
+    if(res.status===429||res.status===503){await sleep(host==='mb'?3000:20000);continue}
+    if(!res.ok)throw new Error('http');
+    return await res.json();
+  }
+  throw new Error('rate');
+}
+const dgURL=p=>{const u=new URL('https://api.discogs.com/'+p);if(D.set.token)u.searchParams.set('token',D.set.token.trim());return u};
+function parseMB(rel){const sides={};let total=0,missing=0,count=0;
+  for(const m of rel.media||[])for(const t of m.tracks||[]){count++;const sec=Math.round((t.length||(t.recording&&t.recording.length)||0)/1000);if(!sec){missing++;continue}total+=sec;
+    const mm=String(t.number||'').toUpperCase().match(/^([A-Z])(?=\d|\.|$)/);if(mm)sides[mm[1]]=(sides[mm[1]]||0)+sec}
+  return{sides,total,missing,count}}
+async function mbLookup(artist,title,count){
+  const q='artist:"'+artist.replace(/["\\]/g,' ')+'" AND release:"'+title.replace(/["\\]/g,' ')+'"';
+  await sleep(1200);
+  const j=await getJ('https://musicbrainz.org/ws/2/release/?fmt=json&limit=15&query='+encodeURIComponent(q),'mb');
+  const vin=x=>(x.media||[]).some(m=>/vinyl|flexi/i.test(m.format||''))?1:0;
+  let c=((j&&j.releases)||[]).filter(x=>(x.score||0)>=85&&(!count||x['track-count']===count));
+  c.sort((a,b)=>(vin(b)-vin(a))||((b.score||0)-(a.score||0)));
+  let best=null;
+  for(const x of c.slice(0,3)){
+    await sleep(1200);
+    const rel=await getJ('https://musicbrainz.org/ws/2/release/'+x.id+'?inc=recordings&fmt=json','mb');if(!rel)continue;
+    const p=parseMB(rel);if(p.total&&!p.missing)return p;if(p.total&&(!best||p.missing<best.missing))best=p;
+  }
+  return best;
+}
+// 1) questa stampa su Discogs, 2) stampa principale dello stesso disco su Discogs, 3) MusicBrainz.
+async function resolveDur(r){
+  let base=null,count=0;
+  if(r.did){
+    const j=await getJ(dgURL('releases/'+encodeURIComponent(r.did)),'dg');
+    base=parseTracks(j&&j.tracklist);count=base.count;
+    if(base.total&&!base.missing)return{...base,src:'discogs',v:2};
+    if(j&&j.master_id){
+      await sleep(dgGap());const m=await getJ(dgURL('masters/'+j.master_id),'dg');
+      if(m&&m.main_release&&m.main_release!==r.did){
+        await sleep(dgGap());const mr=await getJ(dgURL('releases/'+m.main_release),'dg');const p=parseTracks(mr&&mr.tracklist);
+        if(p.total&&(!count||p.count===count)&&(!base.total||p.missing<base.missing))return{...p,src:'master',v:2};
+      }
+    }
+    if(base.total)return{...base,src:'discogs',v:2};
+  }
+  const artist=(r.artist||'').split(',')[0].trim();
+  const mb=artist&&r.title?await mbLookup(artist,r.title,count):null;
+  if(mb&&mb.total)return{...mb,at:Date.now(),src:'mb',v:2};
+  return{sides:{},total:0,missing:0,count,at:Date.now(),src:'',v:2};
+}
 function loadDur(r){
-  if(!r||!r.did||r.dur)return Promise.resolve(r&&r.dur);
+  if(!needDur(r))return Promise.resolve(r&&r.dur);
   if(durLoading.has(r.id))return durLoading.get(r.id);
-  const u=new URL('https://api.discogs.com/releases/'+encodeURIComponent(r.did));if(D.set.token)u.searchParams.set('token',D.set.token.trim());
   durFail.delete(r.id);
-  const pr=fetch(u).then(res=>{if(res.status===404)return{tracklist:[]};if(!res.ok)throw 0;return res.json()}).then(j=>{r.dur=parseTracks(j.tracklist);store();return r.dur}).catch(()=>{durFail.add(r.id);return null}).finally(()=>durLoading.delete(r.id));
+  const pr=resolveDur(r).then(d=>{r.dur=d;store();return d}).catch(()=>{durFail.add(r.id);return null}).finally(()=>durLoading.delete(r.id));
   durLoading.set(r.id,pr);return pr;
 }
+// Tempi di ripiego quando la durata non si trova: media dei dischi dello stesso formato nella collezione.
+const fmtSize=r=>{const f=((r&&r.format)||'').toLowerCase();if(/7"|7''|flexi/.test(f))return'7';if(/10"/.test(f))return'10';if(/\blp\b|album/.test(f))return'lp';if(/12"/.test(f))return'12';return'lp'};
+const SIZE_LABEL={'7':'7"','10':'10"','12':'12"','lp':'LP'},SIZE_BASE={'7':[300,600],'10':[720,1440],'12':[600,1200]};
+let avgCache=null;
+function avgFor(k){
+  if(!avgCache){avgCache={};for(const r of D.records){const d=r.dur;if(!d||!d.total||d.missing)continue;const a=avgCache[fmtSize(r)]||(avgCache[fmtSize(r)]={s:0,ns:0,t:0,nt:0});a.t+=d.total;a.nt++;for(const v of Object.values(d.sides)){a.s+=v;a.ns++}}}
+  return avgCache[k];
+}
+function defDur(r){
+  if(!r)return{side:D.set.side*60,total:D.set.album*60,src:'set'};
+  const k=fmtSize(r),a=avgFor(k),b=SIZE_BASE[k]||[D.set.side*60,D.set.album*60],ok=a&&a.nt>=5;
+  return{side:ok&&a.ns?Math.round(a.s/a.ns):b[0],total:ok?Math.round(a.t/a.nt):b[1],src:ok?'avg':'base',label:SIZE_LABEL[k]};
+}
+const minLbl=t=>secMin(t)+' min';
 const sideKeys=r=>r&&r.dur?Object.keys(r.dur.sides).sort():[];
 const safeURL=u=>typeof u==='string'&&u.startsWith('https://')&&!/spacer\.gif/.test(u)?u:'';
 const KEY='contaore.v1';
@@ -193,7 +261,7 @@ let D=null;
 try{D=normalize(JSON.parse(localStorage.getItem(KEY)))}catch(e){}
 if(!D)D=normalize(fresh());
 try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
-function store(){try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){toast('Memoria piena: esporta un backup')}}
+function store(){avgCache=null;try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){toast('Memoria piena: esporta un backup')}}
 function save(){store();render()}
 
 let tab='home',q='',cf='all',period='all',sortBy='plays',syncing=false,syncInfo='',recMap=new Map(),tick=null;
@@ -251,8 +319,8 @@ function home(){
   <button class="btn ${run?'ink':'red'} play" data-a="${run?'stop':'start'}" ${other?'disabled':''}>${run?'■ Ferma ascolto <span id="el" class="num">0:00</span>':'▶ Inizia ascolto'}</button>
   ${other?'<p class="hint center">Il cronometro è già attivo su un\'altra puntina.</p>':''}
   <div class="quick">
-    <button class="btn" data-a="side" ${run?'disabled':''}><span>Un lato</span><small>${sideKeys(rec).length?'scegli il lato':D.set.side+' min'}</small></button>
-    <button class="btn" data-a="album" ${run?'disabled':''}><span>Disco intero</span><small>${rec&&rec.dur&&rec.dur.total?fsec(rec.dur.total):D.set.album+' min'}</small></button>
+    <button class="btn" data-a="side" ${run?'disabled':''}><span>Un lato</span><small>${sideKeys(rec).length?'scegli il lato':minLbl(defDur(rec).side)}</small></button>
+    <button class="btn" data-a="album" ${run?'disabled':''}><span>Disco intero</span><small>${rec&&rec.dur&&rec.dur.total?fsec(rec.dur.total):minLbl(defDur(rec).total)}</small></button>
     <button class="btn" data-a="manual" ${run?'disabled':''}><span>A mano</span><small>ore e minuti</small></button>
   </div>
   <div class="hd"><h2>Ultimi ascolti</h2>${ses.length?'<button class="btn link" data-a="history">Tutti</button>':''}</div>
@@ -379,9 +447,12 @@ function recEdit(r,done){
 function quickHTML(r){
   const d=r.dur,ks=sideKeys(r),b=(s,k,t,sub)=>`<button class="btn" data-s="${s}"${k?` data-k="${esc(k)}"`:''}><span>${t}</span><small>${sub}</small></button>`;
   let h='';
-  if(ks.length)h+=ks.map(k=>b('qs',k,'+ Lato '+esc(k),fsec(d.sides[k]))).join('');else h+=b('qside','','+ Un lato',D.set.side+' min');
-  h+=b('qalbum','','+ Disco intero',d&&d.total?fsec(d.total):D.set.album+' min')+b('qman','','+ A mano','ore e minuti');
-  const note=!r.did?'Disco aggiunto a mano: uso i tempi standard.':!d&&durFail.has(r.id)?'Discogs non raggiungibile ora: uso i tempi standard.':!d?'Leggo le durate da Discogs…':!d.total?'Durate non indicate su Discogs: uso i tempi standard.':d.missing?'Durate da Discogs (alcune tracce senza durata: tempi un po\' corti).':'Durate esatte da Discogs.';
+  const dd=defDur(r);
+  if(ks.length)h+=ks.map(k=>b('qs',k,'+ Lato '+esc(k),fsec(d.sides[k]))).join('');else h+=b('qside','','+ Un lato',minLbl(dd.side));
+  h+=b('qalbum','','+ Disco intero',d&&d.total?fsec(d.total):minLbl(dd.total))+b('qman','','+ A mano','ore e minuti');
+  const src=d&&d.src==='master'?'da un\'altra stampa su Discogs':d&&d.src==='mb'?'da MusicBrainz':'da Discogs';
+  const fb=dd.src==='avg'?'uso la media dei tuoi '+dd.label+' ('+fsec(dd.side)+' a lato).':'uso un tempo tipico da '+dd.label+' ('+fsec(dd.side)+' a lato).';
+  const note=!d&&durFail.has(r.id)?'Fonti non raggiungibili ora: '+fb:!d&&needDur(r)?'Cerco le durate…':!d||!d.total?'Durata non trovata: '+fb:d.missing?'Durate '+src+' (alcune tracce senza durata: tempi un po\' corti).':'Durate esatte '+src+'.';
   return `<div class="quick">${h}</div><p class="hint center">${note}</p>`;
 }
 function recDetail(id){
@@ -398,7 +469,7 @@ function recDetail(id){
     ${r.did?`<div class="row2"><a class="btn" href="https://www.discogs.com/release/${encodeURIComponent(r.did)}" target="_blank" rel="noopener">Apri su Discogs</a></div>`:'<div class="row2"><button class="btn" data-s="edit">Modifica disco</button><button class="btn danger" data-s="del">Elimina disco</button></div>'}`;
   };
   draw();
-  {const r=recMap.get(id);if(r&&r.did&&!r.dur)loadDur(r).then(()=>{if(ov.isConnected)draw()})}
+  {const r=recMap.get(id);if(needDur(r))loadDur(r).then(()=>{if(ov.isConnected)draw()})}
   ov.addEventListener('click',e=>{
     const d=e.target.closest('[data-a="delses"]');if(d)return delSession(d.dataset.id,draw);
     const q=e.target.closest('[data-s="qside"],[data-s="qalbum"],[data-s="qman"]');
@@ -501,18 +572,18 @@ function log(min,kind,ts,p,rec,note,fromNow=true,extra){
   save();toast('Aggiunti '+dur(min)+(extra&&extra.side?' · lato '+extra.side:'')+(rec?' · '+rec.title:''));
 }
 async function quickSide(rec,fromNow,after){
-  if(rec&&rec.did&&!rec.dur){toast('Leggo le durate da Discogs…');await loadDur(rec)}
+  if(needDur(rec)){toast('Cerco le durate…');await loadDur(rec)}
   const ks=sideKeys(rec),note=fromNow?D.now.note:'';
   const done=(min,ex)=>{log(min,'side',Date.now(),st(),rec,note,fromNow,ex);after&&after()};
-  if(!ks.length)return done(D.set.side,null);
+  if(!ks.length)return done(secMin(defDur(rec).side),null);
   if(ks.length===1)return done(secMin(rec.dur.sides[ks[0]]),{side:ks[0],frac:1});
-  const ov=sheet('Quale lato?',`<div class="list">${ks.map(k=>`<button class="row rowbtn" data-s="side" data-k="${esc(k)}"><span class="tt"><b>Lato ${esc(k)}</b><small>${esc(rec.title)}</small></span><span class="r"><b>${fsec(rec.dur.sides[k])}</b></span></button>`).join('')}</div>${rec.dur.missing?'<p class="hint">Alcune tracce non hanno la durata su Discogs: il tempo può essere un po\' più corto del reale.</p>':''}`);
+  const ov=sheet('Quale lato?',`<div class="list">${ks.map(k=>`<button class="row rowbtn" data-s="side" data-k="${esc(k)}"><span class="tt"><b>Lato ${esc(k)}</b><small>${esc(rec.title)}</small></span><span class="r"><b>${fsec(rec.dur.sides[k])}</b></span></button>`).join('')}</div>${rec.dur.missing?'<p class="hint">Alcune tracce non hanno la durata: il tempo può essere un po\' più corto del reale.</p>':''}`);
   ov.addEventListener('click',e=>{const b=e.target.closest('[data-s="side"]');if(!b)return;closeSheet(ov);const k=b.dataset.k;done(secMin(rec.dur.sides[k]),{side:k,frac:1/ks.length})});
 }
 async function quickAlbum(rec,fromNow,after){
-  if(rec&&rec.did&&!rec.dur){toast('Leggo le durate da Discogs…');await loadDur(rec)}
+  if(needDur(rec)){toast('Cerco le durate…');await loadDur(rec)}
   const t=rec&&rec.dur&&rec.dur.total;
-  log(t?secMin(t):D.set.album,'album',Date.now(),st(),rec,fromNow?D.now.note:'',fromNow);after&&after();
+  log(secMin(t||defDur(rec).total),'album',Date.now(),st(),rec,fromNow?D.now.note:'',fromNow);after&&after();
 }
 function startRun(){D.run={sid:st().id,ts:Date.now()};save()}
 function stopRun(){
@@ -560,7 +631,7 @@ async function syncDiscogs(){
     syncInfo=nf0.format(seen.size)+' dischi su Discogs'+(added?', '+nf0.format(added)+' nuovi':'')+' · '+fdate(D.lastSync);
   }catch(e){syncInfo=e.message||'Importazione non riuscita.';toast(syncInfo)}
   syncing=false;save();
-  if(D.records.some(r=>r.did&&!r.dur))fillDurations();
+  if(D.records.some(needDur))fillDurations();
 }
 
 async function exportData(){
@@ -597,7 +668,7 @@ document.addEventListener('click',e=>{
     case 'side':return quickSide(recMap.get(D.now.rid),true);
     case 'album':return quickAlbum(recMap.get(D.now.rid),true);
     case 'manual':return manualSheet();
-    case 'pick':return pickSheet(r=>{D.now.rid=r.id;save();if(r.did&&!r.dur)loadDur(r).then(()=>{if(tab==='home'&&!$('.ov'))render()})});
+    case 'pick':return pickSheet(r=>{D.now.rid=r.id;save();if(needDur(r))loadDur(r).then(()=>{if(tab==='home'&&!$('.ov'))render()})});
     case 'clearrec':D.now.rid='';return save();
     case 'styli':return styliSheet();
     case 'history':return historySheet(st());
@@ -624,28 +695,19 @@ document.addEventListener('change',e=>{
   else if(t.id==='dtok'){D.set.token=t.value.trim();store()}
   else if(t.id==='imp'&&t.files&&t.files[0]){importData(t.files[0]);t.value=''}
 });
-function autoSync(){if(D.set.user&&!syncing&&Date.now()-(D.lastSync||0)>864e5)syncDiscogs();else if(D.records.some(r=>r.did&&!r.dur))fillDurations()}
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function autoSync(){if(D.set.user&&!syncing&&Date.now()-(D.lastSync||0)>864e5)syncDiscogs();else if(D.records.some(needDur))fillDurations()}
 let durRun=false,durInfo='';
 async function fillDurations(){
   if(durRun||syncing)return;durRun=true;
-  const todo=()=>D.records.filter(r=>r.did&&!r.dur);
+  const todo=()=>D.records.filter(needDur);
   const setD=t=>{durInfo=t;for(const e of document.querySelectorAll('.dsync'))e.textContent=t};
   const list=todo(),n=list.length,gap=D.set.token?1100:2600;let done=0,errs=0;
   for(const r of list){
     if(errs>=3)break;
-    if(r.dur){done++;continue}
-    setD('Scarico le durate da Discogs: '+done+' di '+n+'…');
-    for(let tries=0;tries<4;tries++){
-      const u=new URL('https://api.discogs.com/releases/'+encodeURIComponent(r.did));if(D.set.token)u.searchParams.set('token',D.set.token.trim());
-      let res;try{res=await fetch(u)}catch(e){errs++;break}
-      if(res.status===429){setD('Discogs chiede una pausa, riprendo tra poco…');await sleep(20000);continue}
-      if(res.status===404){r.dur=parseTracks([]);errs=0;break}
-      if(!res.ok){errs++;break}
-      try{r.dur=parseTracks((await res.json()).tracklist);errs=0}catch(e){errs++}
-      break;
-    }
-    done++;if(done%10===0)store();
+    if(!needDur(r)){done++;continue}
+    setD('Cerco le durate (Discogs e MusicBrainz): '+done+' di '+n+'…');
+    if(await loadDur(r))errs=0;else errs++;
+    done++;
     await sleep(gap);
   }
   store();durRun=false;
@@ -655,8 +717,8 @@ async function fillDurations(){
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!$('.ov'))render()});
 
 render();
-if(D.records.some(r=>r.did&&!r.dur))setTimeout(fillDurations,4000);
-{const r=recMap.get(D.now.rid);if(r&&r.did&&!r.dur)loadDur(r).then(()=>{if(tab==='home'&&!$('.ov'))render()})}
+if(D.records.some(needDur))setTimeout(fillDurations,4000);
+{const r=recMap.get(D.now.rid);if(needDur(r))loadDur(r).then(()=>{if(tab==='home'&&!$('.ov'))render()})}
 if('serviceWorker' in navigator&&location.protocol==='https:'&&!location.hostname.endsWith('claude.ai')){
   try{navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
 }
